@@ -403,26 +403,26 @@ def mark_author_check(download_id: int, error: str = "no_author_in_metadata"):
                      (datetime.now().isoformat(), error, download_id))
 
 
-def _row_to_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+def _row_to_entry(conn: sqlite3.Connection, row: sqlite3.Row, related=None) -> dict:
     """Збирає повний dict-запис (сумісний зі старим форматом) з нормалізованих таблиць."""
     did = row["id"]
-    authors = _author_rows(conn, did)
+    authors = _author_rows(conn, did) if related is None else related["authors"]
 
     zip_parts_rows = conn.execute(
         "SELECT path FROM zip_parts WHERE download_id=? ORDER BY part_number", (did,)
-    ).fetchall()
+    ).fetchall() if related is None else related["zip_parts"]
     zip_parts = [r["path"] for r in zip_parts_rows]
 
     archive_msg_rows = conn.execute(
         "SELECT chat_id, message_id FROM archive_messages WHERE download_id=? ORDER BY part_number",
         (did,)
-    ).fetchall()
+    ).fetchall() if related is None else related["archive_messages"]
     archive_messages = [{"chat_id": r["chat_id"], "message_id": r["message_id"]} for r in archive_msg_rows]
 
     image_msg_rows = conn.execute(
         "SELECT file_name, chat_id, message_id, kind FROM image_messages WHERE download_id=? ORDER BY id",
         (did,)
-    ).fetchall()
+    ).fetchall() if related is None else related["image_messages"]
     image_messages = [
         {
             "file_name": r["file_name"], "chat_id": r["chat_id"], "message_id": r["message_id"],
@@ -433,7 +433,7 @@ def _row_to_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
 
     preview_row = conn.execute(
         "SELECT chat_id, message_id FROM preview_messages WHERE download_id=? LIMIT 1", (did,)
-    ).fetchone()
+    ).fetchone() if related is None else next(iter(related["preview_messages"]), None)
     preview_message = (
         {"chat_id": preview_row["chat_id"], "message_id": preview_row["message_id"]}
         if preview_row else {}
@@ -483,6 +483,60 @@ def load_history() -> list[dict]:
             "SELECT * FROM downloads ORDER BY id"
         ).fetchall()
         return [_row_to_entry(conn, row) for row in rows]
+
+
+def load_history_summary() -> list[dict]:
+    """Read navigation metadata without materializing every delivered media message."""
+    with get_db() as conn:
+        rows = conn.execute("""SELECT d.*, EXISTS(
+            SELECT 1 FROM image_messages m WHERE m.download_id=d.id
+        ) AS has_image_messages FROM downloads d ORDER BY d.id""").fetchall()
+        related = {row["id"]: {name: [] for name in (
+            "authors", "zip_parts", "archive_messages", "image_messages", "preview_messages"
+        )} for row in rows}
+        # These small metadata tables are read in bulk. The large image_messages
+        # table is accessed only by indexed EXISTS probes above.
+        queries = {
+            "authors": """SELECT da.download_id, a.*, da.role, da.source
+                FROM authors a JOIN download_authors da ON da.author_id=a.id
+                ORDER BY CASE da.role WHEN 'artist' THEN 0 WHEN 'creator' THEN 1 ELSE 2 END, a.name""",
+            "zip_parts": "SELECT download_id, path FROM zip_parts ORDER BY part_number, id",
+            "archive_messages": "SELECT download_id, chat_id, message_id FROM archive_messages ORDER BY part_number, id",
+            "preview_messages": "SELECT download_id, chat_id, message_id FROM preview_messages ORDER BY id",
+        }
+        for name, query in queries.items():
+            for result in conn.execute(query):
+                item = dict(result)
+                download_id = item.pop("download_id")
+                if download_id in related:
+                    related[download_id][name].append(item)
+        result = []
+        for row in rows:
+            entry = _row_to_entry(conn, row, related[row["id"]])
+            entry["has_image_messages"] = bool(row["has_image_messages"])
+            result.append(entry)
+        return result
+
+
+def get_history_entry(index: Optional[int]) -> Optional[dict]:
+    """Load media references for one selected download, retaining legacy indexes."""
+    if index is None or index < 0:
+        return None
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM downloads ORDER BY id LIMIT 1 OFFSET ?", (index,)).fetchone()
+        return _row_to_entry(conn, row) if row else None
+
+
+def has_interrupted_downloads() -> bool:
+    with get_db() as conn:
+        return conn.execute("SELECT 1 FROM downloads WHERE status='interrupted' LIMIT 1").fetchone() is not None
+
+
+def scheduled_downloads() -> list[dict]:
+    """Read only scheduled jobs; background polling must not hydrate all history."""
+    with get_db() as conn:
+        return [dict(row, _id=row["id"]) for row in conn.execute("""SELECT * FROM downloads
+            WHERE status='interrupted' AND resume_url!='' AND auto_resume_at!='' ORDER BY id""")]
 
 
 def add_history_entry(url: str, download_dir: str) -> int:
@@ -624,6 +678,18 @@ def recover_video_downloads():
         )
 
 
+def recover_gallery_downloads() -> int:
+    """Release jobs abandoned by the previous process without starting downloads."""
+    with get_db() as conn:
+        result = conn.execute("""UPDATE downloads SET status='interrupted',
+            resume_url=CASE WHEN resume_url='' THEN url ELSE resume_url END,
+            auto_resume_at='', auto_resume_chat_id='',
+            gallery_name=CASE WHEN gallery_name='in_progress'
+                             THEN 'Завантаження перервано' ELSE gallery_name END
+            WHERE media_kind='gallery' AND status='in_progress'""")
+        return result.rowcount
+
+
 def update_history_entry(index: int, **kwargs):
     """
     Оновлює запис за порядковим індексом.
@@ -735,10 +801,9 @@ def _update_preview(conn: sqlite3.Connection, download_id: int, kwargs: dict):
 
 def delete_history_entry(index: int) -> Optional[dict]:
     """Видаляє запис за індексом. Повертає видалений dict або None."""
-    history = load_history()
-    if index < 0 or index >= len(history):
+    entry = get_history_entry(index)
+    if entry is None:
         return None
-    entry = history[index]
     download_id = entry["_id"]
     with get_db() as conn:
         conn.execute("DELETE FROM downloads WHERE id=?", (download_id,))
@@ -835,7 +900,7 @@ def find_done_entry_by_url(normalized_url: str) -> Optional[int]:
     best_index = None
     best_score = -1
 
-    for idx, entry in enumerate(load_history()):
+    for idx, entry in enumerate(load_history_summary()):
         if entry.get("status") != "done":
             continue
         if _normalize_gallery_url(entry.get("url", "")) != normalized_url:
@@ -952,16 +1017,14 @@ def save_history(history: list[dict]):
 def _index_to_id(index: int) -> Optional[int]:
     """Конвертує порядковий індекс (0-based) у primary key downloads.id."""
     with get_db() as conn:
-        rows = conn.execute("SELECT id FROM downloads ORDER BY id").fetchall()
-        if index < 0 or index >= len(rows):
+        if index < 0:
             return None
-        return rows[index]["id"]
+        row = conn.execute("SELECT id FROM downloads ORDER BY id LIMIT 1 OFFSET ?", (index,)).fetchone()
+        return row["id"] if row else None
 
 
 def _id_to_index(download_id: int) -> Optional[int]:
     with get_db() as conn:
-        rows = conn.execute("SELECT id FROM downloads ORDER BY id").fetchall()
-        for i, row in enumerate(rows):
-            if row["id"] == download_id:
-                return i
-        return None
+        row = conn.execute("""SELECT (SELECT count(*) FROM downloads WHERE id < d.id) AS idx
+                              FROM downloads d WHERE id=?""", (download_id,)).fetchone()
+        return row["idx"] if row else None

@@ -5,3 +5,9 @@ history.json
 .pixiv-auth/
 .video-auth/
 videos/
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+arhive

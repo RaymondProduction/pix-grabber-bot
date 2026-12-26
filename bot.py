@@ -98,7 +98,7 @@ def format_auto_resume_delay(seconds: int) -> str:
 
 def has_background_resumes() -> bool:
     try:
-        return any(entry.get("status") == "interrupted" for entry in db.load_history())
+        return db.has_interrupted_downloads()
     except Exception:
         return False
 
@@ -443,8 +443,9 @@ def can_access_entry(entry: dict, chat_id: int) -> bool:
     return entry.get("media_kind") != "video" or entry.get("owner_chat_id") == str(chat_id)
 
 
-def visible_history(chat_id: int) -> list[dict]:
-    return [dict(entry, _history_index=index) for index, entry in enumerate(db.load_history())
+def visible_history(chat_id: int, *, include_media: bool = False) -> list[dict]:
+    history = db.load_history() if include_media else db.load_history_summary()
+    return [dict(entry, _history_index=index) for index, entry in enumerate(history)
             if can_access_entry(entry, chat_id)]
 
 
@@ -454,7 +455,7 @@ async def protect_video_history(handler, event, data):
                 "delete_history_item", "archive_item"}
     prefix, _, value = (event.data or "").partition(":")
     if prefix in prefixes:
-        history = db.load_history()
+        history = db.load_history_summary()
         if (not value.isdigit() or int(value) >= len(history) or not event.message
                 or not can_access_entry(history[int(value)], event.message.chat.id)):
             await event.answer("Запис не знайдено в цьому чаті.", show_alert=True)
@@ -566,7 +567,7 @@ async def send_video_parts(message, entry: dict, path: Path, title: str) -> bool
         return False
     generation = parts[0].parent.name
     db.clear_video_delivery_messages(download_id, path.name, keep_generation=generation if reused else None)
-    current = db.load_history()[db.find_history_index_by_id(download_id)]
+    current = db.get_history_entry(db.find_history_index_by_id(download_id))
     refs = {(ref["kind"], ref["file_name"]): ref for ref in get_image_messages(current)}
     preview_ref = refs.get(("video_preview", f"{generation}/{path.name}"))
     if not await forward_video_reference(message, preview_ref):
@@ -625,7 +626,7 @@ async def send_saved_videos(message, index: int, entry: dict, *, as_document: bo
         current_index = db.find_history_index_by_id(entry["_id"])
         if current_index is None:
             return 0
-        entry = db.load_history()[current_index]
+        entry = db.get_history_entry(current_index)
         if not can_access_entry(entry, message.chat.id):
             return 0
         return await deliver_saved_videos(message, entry, as_document=as_document)
@@ -753,7 +754,7 @@ async def run_video_download(message, url: str, history_index: int, download_dir
     db.update_history_entry(history_index, status="interrupted" if error else "done",
                             gallery_name=title, image_count=len(items),
                             resume_url=url if error else "", auto_resume_at="", auto_resume_chat_id="")
-    entry = db.load_history()[history_index]
+    entry = db.get_history_entry(history_index)
     if error:
         await message.answer(f"⚠️ {html.escape(str(error))}")
         if isinstance(error, VideoAuthError) or getattr(error, "suggest_login", False):
@@ -772,7 +773,7 @@ def search_history_entries(query: str, chat_id: Optional[int] = None) -> list[tu
     normalized = query.strip().lower()
     if not normalized:
         return []
-    history = db.load_history()
+    history = db.load_history_summary()
     results = [
         (i, entry) for i, entry in enumerate(history)
         if can_access_entry(entry, chat_id) and (normalized in entry.get("gallery_name", "").lower()
@@ -1042,7 +1043,7 @@ async def send_archive_preview(
     gallery_name: str, image_count: int, history_index: int
 ):
     # Якщо превʼю вже збережено в БД — не відправляємо повторно
-    history = db.load_history()
+    history = db.load_history_summary()
     entry = history[history_index] if 0 <= history_index < len(history) else {}
     if 0 <= history_index < len(history):
         existing_preview = history[history_index].get("preview_message") or {}
@@ -1164,10 +1165,7 @@ async def send_history_item_preview(message: types.Message, index: int, entry: d
 
 
 def _get_download_id(history_index: int) -> Optional[int]:
-    history = db.load_history()
-    if 0 <= history_index < len(history):
-        return history[history_index].get("_id")
-    return None
+    return db.find_download_id_by_index(history_index)
 
 
 def build_archive_part_name(base_name: str, part_number: int, total_parts: int) -> str:
@@ -1251,7 +1249,7 @@ async def send_single_archive_part(
 
 def _get_existing_zip_parts_from_db(history_index: int) -> list[str]:
     """Повертає список zip_parts що вже збережені в БД для цього запису."""
-    history = db.load_history()
+    history = db.load_history_summary()
     if 0 <= history_index < len(history):
         return history[history_index].get("zip_parts") or []
     return []
@@ -1427,7 +1425,7 @@ async def finalize_streaming_archives(
     cleanup_all_downloaded_images(state)
     cleanup_download_folder(folder)
 
-    entry = db.load_history()[history_index]
+    entry = db.get_history_entry(history_index)
     delivery_note = ""
     if len(entry.get("archive_messages") or []) < len(entry.get("zip_parts") or []):
         delivery_note = "\n⚠️ Частину архівів не надіслано. Вони збережені — відкрий запис в історії та надішли архів повторно."
@@ -1441,11 +1439,11 @@ async def finalize_streaming_archives(
 
 
 def move_entry_archives_to_archive_dir(index: int) -> tuple[int, list[str]]:
-    history = db.load_history()
+    history = db.load_history_summary()
     if index < 0 or index >= len(history):
         return 0, []
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
     zip_parts = get_zip_parts(entry)
     moved_paths = []
 
@@ -1471,7 +1469,7 @@ def move_entry_archives_to_archive_dir(index: int) -> tuple[int, list[str]]:
 
 
 def archive_all_entries() -> tuple[int, int]:
-    history = db.load_history()
+    history = db.load_history_summary()
     processed, total_moved = 0, 0
     for idx, entry in enumerate(history):
         if entry.get("status") != "done":
@@ -1485,11 +1483,11 @@ def archive_all_entries() -> tuple[int, int]:
 
 def find_done_history_entry_by_url(url: str, chat_id: Optional[int] = None) -> Optional[int]:
     if video_platform(url):
-        for index, entry in reversed(list(enumerate(db.load_history()))):
+        for index, entry in reversed(list(enumerate(db.load_history_summary()))):
             if (entry.get("media_kind") == "video" and entry.get("status") == "done"
                     and can_access_entry(entry, chat_id)
                     and normalize_gallery_url(entry["url"]) == normalize_gallery_url(url)
-                    and (entry.get("image_messages") or any(
+                    and (entry.get("has_image_messages") or entry.get("image_messages") or any(
                         (Path(entry["download_dir"]) / item["file"]).is_file()
                         for item in saved_videos(Path(entry["download_dir"]))))):
                 return index
@@ -1755,7 +1753,7 @@ def get_background_resume_items(chat_id: Optional[int] = None) -> tuple[list[tup
     unscheduled = []
     without_resume_url = []
 
-    for index, entry in enumerate(db.load_history()):
+    for index, entry in enumerate(db.load_history_summary()):
         if chat_id is not None and not can_access_entry(entry, chat_id):
             continue
         if entry.get("status") != "interrupted":
@@ -1856,7 +1854,7 @@ def schedule_entry_for_background_resume(index: int, entry: dict, chat_id: int) 
 async def run_download(message: types.Message, url: str, history_index: int, download_dir: Path):
     platform = video_platform(url)
     if platform:
-        entry = db.load_history()[history_index]
+        entry = db.get_history_entry(history_index)
         if entry.get("media_kind") != "video":
             # Older versions sent unsupported videos to gallery-dl's images directory.
             download_dir = VIDEO_DOWNLOAD_DIR / platform / str(message.chat.id) / f"retry_{entry['_id']}"
@@ -1881,6 +1879,7 @@ async def run_gallery_download(message: types.Message, url: str, history_index: 
         sys.executable, "-m", "gallery_dl",
         "--dest", str(download_dir),
         "--filename", "{num:0>4}.{extension}",
+        "--windows-filenames",  # Keep gallery directories compatible with exFAT SSDs.
         "--no-mtime",
         "--retries",      str(CONFIG.get("gallery_dl_retries", 5)),
         "--sleep",        str(CONFIG.get("gallery_dl_sleep", 1)),
@@ -1916,7 +1915,7 @@ async def run_gallery_download(message: types.Message, url: str, history_index: 
     stall_timeout = PIXIV_STALL_TIMEOUT if pixiv_download else STALL_TIMEOUT
 
     # Підтягуємо кількість зображень з попередніх сеансів докачки
-    prev_entry = db.load_history()
+    prev_entry = db.load_history_summary()
     prev_image_count = prev_entry[history_index].get("image_count", 0) if history_index < len(prev_entry) else 0
 
     archive_state = {
@@ -2094,7 +2093,7 @@ async def run_gallery_download(message: types.Message, url: str, history_index: 
 
         retry_count = 0
         if resume_url:
-            history = db.load_history()
+            history = db.load_history_summary()
             retry_count = (history[history_index].get("retry_count") or 0) + 1 if history_index < len(history) else 1
 
         gave_up = bool(resume_url) and retry_count >= AUTO_RESUME_MAX_RETRIES
@@ -2186,10 +2185,12 @@ async def auto_resume_worker():
         if active_downloads > 0 or not get_download_queue().empty():
             continue
 
-        history = db.load_history()
         now = datetime.now()
 
-        for index, entry in enumerate(history):
+        for entry in db.scheduled_downloads():
+            index = db.find_history_index_by_id(entry["_id"])
+            if index is None:
+                continue
             auto_resume_at = entry.get("auto_resume_at", "")
             if entry.get("status") != "interrupted" or not entry.get("resume_url") or not auto_resume_at:
                 continue
@@ -2217,7 +2218,11 @@ async def auto_resume_worker():
 
             logging.info(f"[auto_resume] Автодокачка history_index={index}")
             message = ChatMessageProxy(int(chat_id))
-            await message.answer("⏩ Починаю автоматичну докачку...")
+            try:
+                await message.answer("⏩ Починаю автоматичну докачку...")
+            except TelegramAPIError as error:
+                logging.warning("Could not announce automatic resume: %s", error)
+                continue
 
             if entry.get("media_kind") == "video" and int(chat_id) > 0:
                 if enqueue_video_retry(int(chat_id), entry):
@@ -2260,7 +2265,7 @@ async def queue_worker():
 def _find_active_history_entry_by_url(url: str, chat_id: Optional[int] = None) -> Optional[int]:
     """Повертає індекс interrupted/in_progress запису для URL, якщо є."""
     normalized = normalize_gallery_url(url)
-    history = db.load_history()
+    history = db.load_history_summary()
     for i, entry in enumerate(history):
         if not can_access_entry(entry, chat_id):
             continue
@@ -2288,8 +2293,7 @@ async def handle_url(message: types.Message, url: str):
     active_index = _find_active_history_entry_by_url(url, message.chat.id)
     if active_index is not None:
         db.discard_download_request(token, message.chat.id)
-        history = db.load_history()
-        entry = history[active_index]
+        entry = db.get_history_entry(active_index)
         status = entry.get("status")
         if status == "interrupted" and entry.get("resume_url"):
             await message.answer(
@@ -2319,8 +2323,7 @@ async def handle_url(message: types.Message, url: str):
     existing_index = find_done_history_entry_by_url(url, message.chat.id)
     if existing_index is not None:
         db.discard_download_request(token, message.chat.id)
-        history = db.load_history()
-        entry = history[existing_index]
+        entry = db.get_history_entry(existing_index)
         if entry.get("media_kind") == "video":
             await message.answer(f"🎬 <b>{html.escape(entry['gallery_name'])}</b>\n{format_author_lines(entry)}")
             await send_saved_videos(message, existing_index, entry)
@@ -2406,7 +2409,7 @@ async def grab_pending_downloads(message: types.Message):
         if entry["status"] in ("in_progress", "interrupted")
         or (entry["status"] == "done" and (
             entry.get("archive_messages") or any(Path(p).exists() for p in entry.get("zip_parts", []))
-            or (entry.get("media_kind") == "video" and (entry.get("image_messages") or any(
+            or (entry.get("media_kind") == "video" and (entry.get("has_image_messages") or entry.get("image_messages") or any(
                 (Path(entry["download_dir"]) / item["file"]).is_file()
                 for item in saved_videos(Path(entry["download_dir"])))))
         ))
@@ -2434,12 +2437,12 @@ async def grab_pending_downloads(message: types.Message):
 
 
 async def send_existing_archive_from_history(message: types.Message, index: int):
-    history = db.load_history()
+    history = db.load_history_summary()
     if index < 0 or index >= len(history):
         await message.answer("Запис не знайдено.", reply_markup=build_main_menu())
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
     if entry.get("media_kind") == "video":
         await send_saved_videos(message, index, entry)
         return
@@ -2626,11 +2629,12 @@ async def select_history_pages_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "export_history_json")
 async def export_history_json_callback(callback: types.CallbackQuery):
     await callback.answer()
-    history = visible_history(callback.message.chat.id)
+    history = await asyncio.to_thread(visible_history, callback.message.chat.id, include_media=True)
     if not history:
         await callback.message.answer("Історія порожня.", reply_markup=build_service_menu())
         return
-    data = json.dumps(history, ensure_ascii=False, indent=2).encode('utf-8')
+    text = await asyncio.to_thread(json.dumps, history, ensure_ascii=False, indent=2)
+    data = text.encode('utf-8')
     filename = f"history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     await callback.message.answer_document(
         types.BufferedInputFile(data, filename=filename),
@@ -2668,7 +2672,7 @@ async def schedule_background_resumes_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "start_next_background_resume")
 async def start_next_background_resume_callback(callback: types.CallbackQuery):
     global queue_worker_started
-    history = db.load_history()
+    history = db.load_history_summary()
     candidates = [
         (index, entry) for index, entry in enumerate(history)
         if entry.get("status") == "interrupted" and entry.get("resume_url")
@@ -2752,13 +2756,13 @@ async def back_to_start_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("history_item:"))
 async def history_item_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
 
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
     if entry.get("media_kind") == "video":
         if not can_access_entry(entry, callback.message.chat.id):
             await callback.answer("Запис не знайдено.", show_alert=True)
@@ -2863,11 +2867,11 @@ async def history_item_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("get_url:"))
 async def get_url_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
-    entry = history[index]
+    entry = db.get_history_entry(index)
     await callback.answer()
     await callback.message.answer(
         f"🔗 Посилання для <b>{entry['gallery_name']}</b>:\n<a href=\"{entry['url']}\">{entry['url']}</a>",
@@ -2878,12 +2882,12 @@ async def get_url_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("delete_history_item:"))
 async def delete_history_item_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
     PENDING_DELETE_REQUESTS[callback.from_user.id] = index
     await callback.answer()
     await callback.message.answer(
@@ -2905,11 +2909,11 @@ async def cancel_delete_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("archive_item:"))
 async def archive_item_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
-    entry = history[index]
+    entry = db.get_history_entry(index)
     moved_count, moved_paths = move_entry_archives_to_archive_dir(index)
     await callback.answer()
     if moved_count == 0:
@@ -2929,12 +2933,12 @@ async def archive_item_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("all_photos:"))
 async def all_photos_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
 
     if entry.get("status") == "interrupted" and entry.get("resume_url"):
         await callback.answer()
@@ -2989,12 +2993,12 @@ async def all_photos_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("partial:"))
 async def partial_resend_request(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
 
     if entry.get("status") == "interrupted" and entry.get("resume_url"):
         await callback.answer()
@@ -3047,12 +3051,12 @@ async def partial_resend_request(callback: types.CallbackQuery):
 async def resume_download(callback: types.CallbackQuery):
     global queue_worker_started
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if index >= len(history):
         await callback.answer("Запис не знайдено.", show_alert=True)
         return
 
-    entry = history[index]
+    entry = db.get_history_entry(index)
     if entry.get("media_kind") == "video" and callback.message.chat.id > 0:
         if not enqueue_video_retry(callback.message.chat.id, entry):
             await callback.answer("Відео вже завантажене або додане в чергу.", show_alert=True)
@@ -3126,7 +3130,7 @@ async def cmd_grab_pending(message: types.Message):
 @dp.callback_query(F.data.startswith("video_document:"))
 async def video_document_callback(callback: types.CallbackQuery):
     index = int(callback.data.split(":", 1)[1])
-    history = db.load_history()
+    history = db.load_history_summary()
     if (index < 0 or index >= len(history) or history[index].get("media_kind") != "video"
             or not can_access_entry(history[index], callback.message.chat.id)):
         await callback.answer("Запис не знайдено в цьому чаті.", show_alert=True)
@@ -3396,7 +3400,7 @@ async def handle_partial_selection(message: types.Message):
     if message.from_user.id in PENDING_DELETE_REQUESTS:
         index = PENDING_DELETE_REQUESTS.pop(message.from_user.id)
         if message.text.strip() == "DELETE":
-            history = db.load_history()
+            history = db.load_history_summary()
             if index >= len(history) or not can_access_entry(history[index], message.chat.id):
                 await message.answer("Запис не знайдено в цьому чаті.")
                 return
@@ -3423,9 +3427,8 @@ async def handle_partial_selection(message: types.Message):
 
     zip_parts = [Path(p) for p in pending.get("zip_parts", [])]
     existing_zips = [p for p in zip_parts if p.exists()]
-    history = db.load_history()
     history_index = pending.get("history_index")
-    entry = history[history_index] if history_index is not None and history_index < len(history) else {}
+    entry = (db.get_history_entry(history_index) or {}) if history_index is not None else {}
     image_messages = get_image_messages(entry)
 
     if not existing_zips and not image_messages:
@@ -3466,7 +3469,7 @@ async def handle_partial_selection(message: types.Message):
 
 def recover_legacy_video_downloads():
     """Recover empty gallery failures only when their original chat is known."""
-    for entry in db.load_history():
+    for entry in db.load_history_summary():
         platform = video_platform(entry["url"])
         if (entry.get("media_kind") == "video" or entry.get("status") not in ("interrupted", "failed")
                 or entry.get("image_count") or platform not in ("youtube", "xvideos")):
@@ -3482,6 +3485,9 @@ def recover_legacy_video_downloads():
 async def main():
     db.init_db()
     db.recover_video_downloads()
+    recovered = db.recover_gallery_downloads()
+    if recovered:
+        logging.info("Recovered %s interrupted gallery downloads", recovered)
     recover_legacy_video_downloads()
     get_download_queue()
     asyncio.create_task(auto_resume_worker())

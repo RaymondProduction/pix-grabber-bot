@@ -319,11 +319,11 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_download_without_resume_can_be_retried(self):
         self.module.pixiv_auth.save_token(123, "synthetic-token")
-        entry = {"url": GALLERY, "status": "interrupted", "resume_url": ""}
+        index = self.module.db.add_history_entry(GALLERY, "images/interrupted")
+        self.module.db.update_history_entry(index, status="interrupted", resume_url="")
         message = Message(message_id=1, date=datetime.now(timezone.utc),
                           chat=Chat(id=123, type="private")).as_(self.module.bot)
-        with patch.object(self.module.db, "load_history", return_value=[entry]):
-            await self.module.handle_url(message, GALLERY)
+        await self.module.handle_url(message, GALLERY)
         self.assertIn("наново", self.session.calls[0].text)
         self.assertTrue(self.session.calls[0].reply_markup.inline_keyboard[0][0].callback_data.startswith("mode:new:"))
 

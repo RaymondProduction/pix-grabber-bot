@@ -13,7 +13,7 @@ echo "========================================"
 BOT_DIR="$(pwd)"
 BOT_NAME="pixgrabber-bot"
 SERVICE_NAME="${BOT_NAME}.service"
-LOG_FILE="/var/log/${BOT_NAME}.log"
+LOG_FILE="/var/log/pix-grabber-bot.log"
 
 echo "Bot directory: $BOT_DIR"
 
@@ -67,14 +67,15 @@ sudo chmod 644 /etc/systemd/system/${SERVICE_NAME}
 # ====================== ENABLE AND START SERVICE ======================
 echo "Enabling and starting the service..."
 
-sudo systemctl daemon-reload
-sudo systemctl enable ${SERVICE_NAME}
-sudo systemctl start ${SERVICE_NAME}
-
 # Create log file with correct permissions
 sudo touch ${LOG_FILE}
 sudo chown $(whoami):$(whoami) ${LOG_FILE}
 sudo chmod 644 ${LOG_FILE}
+
+sudo systemctl daemon-reload
+sudo systemctl enable ${SERVICE_NAME}
+sudo systemctl restart ${SERVICE_NAME}
+sudo systemctl is-active --quiet ${SERVICE_NAME}
 
 echo "========================================"
 echo "✅ Installation completed successfully!"

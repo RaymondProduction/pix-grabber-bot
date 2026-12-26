@@ -222,6 +222,58 @@ class PendingDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(db.get_download_request(token, 123))
         self.assertEqual(db.load_history(), [])
 
+    async def test_startup_makes_abandoned_gallery_resumable_in_its_existing_folder(self):
+        index = db.add_history_entry(URL, "images/original")
+        download_id = db.find_download_id_by_index(index)
+        with patch.object(self.module.dp, "start_polling", AsyncMock()), \
+                patch.object(self.module, "auto_resume_worker", AsyncMock()):
+            await self.module.main()
+            await asyncio.sleep(0)
+        entry = db.get_history_entry(index)
+        self.assertEqual(entry["status"], "interrupted")
+        self.assertEqual(entry["resume_url"], URL)
+        with patch.object(db, "load_history", side_effect=AssertionError("Full history must not be loaded")):
+            await self.module.handle_url(self.message, URL)
+            self.assertIn("Докачати", self.message.answer.await_args.args[0])
+            callback = SimpleNamespace(data=f"resume:{index}", message=self.message, answer=AsyncMock())
+            await self.module.resume_download(callback)
+        job = self.module.get_download_queue().get_nowait()
+        self.assertEqual(job[2], download_id)
+        self.assertEqual(job[3], Path("images/original"))
+        self.assertEqual(db.get_history_entry(index)["status"], "in_progress")
+
+    async def test_network_failure_does_not_kill_background_resume_worker(self):
+        from aiogram.exceptions import TelegramNetworkError
+        from aiogram.methods import SendMessage
+        index = db.add_history_entry(URL, "images/original")
+        db.update_history_entry(index, status="interrupted", resume_url=URL,
+                                auto_resume_at="2020-01-01 00:00:00", auto_resume_chat_id="123")
+        self.message.answer.side_effect = TelegramNetworkError(
+            method=SendMessage(chat_id=123, text="test"), message="offline")
+        with patch.object(self.module, "ChatMessageProxy", return_value=self.message), \
+                patch.object(self.module.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError()])), \
+                patch.object(db, "load_history", side_effect=AssertionError("Full history must not be loaded")):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.module.auto_resume_worker()
+        self.assertEqual(db.get_history_entry(index)["status"], "interrupted")
+        self.assertTrue(db.get_history_entry(index)["auto_resume_at"])
+        self.assertTrue(self.module.get_download_queue().empty())
+
+    async def test_json_export_retains_media_references_and_chat_scope(self):
+        own = db.add_history_entry(URL, "images/own")
+        own_id = db.find_download_id_by_index(own)
+        db.append_image_message(own_id, "photo.jpg", "123", 42)
+        foreign = db.add_history_entry("https://facebook.com/reel/456", "videos/foreign")
+        db.update_history_entry(foreign, media_kind="video", owner_chat_id="456")
+        self.message.answer_document = AsyncMock()
+        callback = SimpleNamespace(message=self.message, answer=AsyncMock())
+        await self.module.export_history_json_callback(callback)
+        document = self.message.answer_document.await_args.args[0]
+        exported = json.loads(document.data)
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0]["_id"], own_id)
+        self.assertEqual(exported[0]["image_messages"][0]["message_id"], 42)
+
     def test_v4_upgrade_preserves_history_and_pending_links(self):
         db.add_history_entry(URL, "images/test")
         before = db.load_history()
