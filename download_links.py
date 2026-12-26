@@ -6,12 +6,14 @@ import re
 import secrets
 import stat
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
 import db
+from gallery_archives import GalleryArchives, GalleryArchiveError
 from video_support import saved_videos
 
 
@@ -49,6 +51,7 @@ class DownloadLinks:
             raise DownloadLinkError("Invalid download_http_port")
         self.roots = tuple(Path(root).absolute() for root in roots)
         self.archive_root = Path(archive_root) if archive_root is not None else None
+        self.gallery_archives = GalleryArchives(self.archive_root, self._file) if self.archive_root is not None else None
 
     def _file(self, path: Path):
         try:
@@ -77,10 +80,32 @@ class DownloadLinks:
             if self.archive_root is not None:
                 candidates += [self.archive_root / path.name for path in candidates if not path.exists()]
         if not any(candidate.resolve() == resolved for candidate in candidates):
-            raise DownloadLinkError("File is not a completed download")
+            try:
+                is_full_gallery = (entry["media_kind"] == "gallery" and self.gallery_archives is not None
+                                   and self.gallery_archives.target(entry).resolve() == resolved)
+            except GalleryArchiveError:
+                is_full_gallery = False
+            if not is_full_gallery:
+                raise DownloadLinkError("File is not a completed download")
         return resolved, info
 
+    def prepare_gallery_archive(self, download_id: int, chat_id: int) -> Path:
+        entry = db.download_link_entry(download_id, chat_id)
+        if entry is None or not self.enabled or self.gallery_archives is None:
+            raise DownloadLinkError("Цільний архів недоступний у цьому чаті.")
+        try:
+            return self.gallery_archives.prepare(entry, lambda: db.active_download_paths(int(time.time())), self.ttl)
+        except GalleryArchiveError as error:
+            raise DownloadLinkError(str(error)) from error
+
     def issue(self, download_id: int, chat_id: int, path: Path) -> dict:
+        # Cache cleanup and issuing a new lease must agree on active links.
+        gallery = self.gallery_archives
+        guard = gallery.lock if gallery and path.parent.resolve() == gallery.cache.resolve() else nullcontext()
+        with guard:
+            return self._issue(download_id, chat_id, path)
+
+    def _issue(self, download_id: int, chat_id: int, path: Path) -> dict:
         if not self.enabled:
             raise DownloadLinkError("Direct downloads are not configured")
         resolved, info = self._authorized_file(download_id, chat_id, path)

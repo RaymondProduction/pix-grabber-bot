@@ -597,6 +597,13 @@ def linked_download_paths(download_id: int, now: int) -> set[str]:
             (download_id, now))}
 
 
+def active_download_paths(now: int) -> set[str]:
+    """Keep generated archives while any issued download link is still valid."""
+    with get_db() as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT DISTINCT path FROM download_links WHERE expires_at>?", (now,))}
+
+
 def add_history_entry(url: str, download_dir: str) -> int:
     """
     Додає новий запис. Повертає його порядковий індекс у списку (0-based),

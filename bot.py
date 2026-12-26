@@ -411,15 +411,18 @@ def build_resume_keyboard(index: int) -> InlineKeyboardMarkup:
 
 def build_history_actions_keyboard(index: int, url: str) -> InlineKeyboardMarkup:
     buttons = [
-        [InlineKeyboardButton(text="📦 Переслати архів", callback_data=f"resend:{index}")],
+        [InlineKeyboardButton(text="📨 Переслати частинами в Telegram", callback_data=f"resend:{index}")],
         [InlineKeyboardButton(text="🖼 Фото й анімації зі скачаного", callback_data=f"all_photos:{index}")],
         [InlineKeyboardButton(text="🔗 Джерело", callback_data=f"get_url:{index}")],
         [InlineKeyboardButton(text="🗑 Видалити з історії", callback_data=f"delete_history_item:{index}")],
         [InlineKeyboardButton(text="⬅️ До історії", callback_data="show_history")]
     ]
     if download_links.enabled:
-        buttons.insert(0, [InlineKeyboardButton(text="⬇️ Завантажити з Raspberry Pi",
-            callback_data=f"file_links:{db.find_download_id_by_index(index)}")])
+        download_id = db.find_download_id_by_index(index)
+        buttons[0:0] = [
+            [InlineKeyboardButton(text="📦 Завантажити цільний ZIP", callback_data=f"gallery_zip:{download_id}")],
+            [InlineKeyboardButton(text="📂 Завантажити окремі ZIP-частини", callback_data=f"file_links:{download_id}")],
+        ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -569,15 +572,17 @@ async def forward_video_reference(message, ref: dict | None) -> bool:
         return False
 
 
-async def send_file_link(message, download_id: int, path: Path, title: str, *, video: bool = False) -> bool:
+async def send_file_link(message, download_id: int, path: Path, title: str, *, video: bool = False,
+                         full_gallery: bool = False) -> bool:
     if not download_links.enabled:
         return False
     try:
         link = await asyncio.to_thread(download_links.issue, download_id, message.chat.id, path)
     except DownloadLinkError:
         return False
-    buttons = [[InlineKeyboardButton(text="⬇️ Завантажити оригінал", url=link["url"])]]
-    if video:
+    label = "📦 Завантажити цільний ZIP" if full_gallery else "⬇️ Завантажити оригінал"
+    buttons = [[InlineKeyboardButton(text=label, url=link["url"])]]
+    if video or full_gallery:
         buttons.append([InlineKeyboardButton(text="📦 Надіслати частинами в Telegram",
                                              callback_data=f"file_parts:{download_id}")])
     try:
@@ -592,6 +597,24 @@ async def send_file_link(message, download_id: int, path: Path, title: str, *, v
         db.revoke_download_link(link["token_hash"])
         raise
     return True
+
+
+@dp.callback_query(F.data.startswith("gallery_zip:"))
+async def gallery_zip_callback(callback: types.CallbackQuery):
+    value = callback.data.partition(":")[2]
+    entry = db.download_link_entry(int(value), callback.message.chat.id) if value.isdigit() and callback.message else None
+    if entry is None or entry["media_kind"] != "gallery" or not download_links.enabled:
+        await callback.answer("Цільний архів недоступний у цьому чаті.", show_alert=True)
+        return
+    await callback.answer()
+    await callback.message.answer("📦 Готую цільний ZIP із зображеннями та анімаціями. Для великої галереї це може зайняти кілька хвилин…")
+    try:
+        path = await asyncio.to_thread(download_links.prepare_gallery_archive, entry["id"], callback.message.chat.id)
+    except DownloadLinkError as error:
+        await callback.message.answer(f"⚠️ {html.escape(str(error))}")
+        return
+    if not await send_file_link(callback.message, entry["id"], path, entry["gallery_name"], full_gallery=True):
+        await callback.message.answer("Галерея змінилася або стала недоступною. Відкрий її в історії та спробуй ще раз.")
 
 
 @dp.callback_query(F.data.startswith("file_links:"))
@@ -619,10 +642,15 @@ async def file_links_callback(callback: types.CallbackQuery):
 async def file_parts_callback(callback: types.CallbackQuery):
     value = callback.data.partition(":")[2]
     entry = db.download_link_entry(int(value), callback.message.chat.id) if value.isdigit() and callback.message else None
-    if entry is None or entry["media_kind"] != "video":
+    if entry is None:
         await callback.answer("Запис не знайдено в цьому чаті.", show_alert=True)
         return
     await callback.answer()
+    if entry["media_kind"] == "gallery":
+        index = db.find_history_index_by_id(entry["id"])
+        if index is not None:
+            await send_existing_archive_from_history(callback.message, index)
+        return
     async with video_delivery_lock:
         current = db.get_history_entry(db.find_history_index_by_id(entry["id"]))
         if current is None:
@@ -1528,7 +1556,7 @@ async def finalize_streaming_archives(
         f"{format_author_lines(entry)}"
         f"📦 Архівних частин (цей сеанс): {len(state['zip_paths'])}\n"
         f"🖼 Файлів загалом: {total_image_count}{delivery_note}",
-        reply_markup=build_main_menu()
+        reply_markup=build_history_actions_keyboard(history_index, entry["url"]) if download_links.enabled else build_main_menu()
     )
 
 

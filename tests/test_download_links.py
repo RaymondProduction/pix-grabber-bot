@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -207,7 +208,7 @@ class BotDownloadLinkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_foreign_chat_cannot_request_links_or_parts(self):
         self.message.chat.id = 456
-        for name in ("file_links_callback", "file_parts_callback"):
+        for name in ("file_links_callback", "file_parts_callback", "gallery_zip_callback"):
             callback = SimpleNamespace(data=f"file_links:{self.did}", message=self.message, answer=AsyncMock())
             await getattr(self.bot, name)(callback)
             self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
@@ -225,6 +226,43 @@ class BotDownloadLinkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.bot, "send_video_parts", AsyncMock(return_value=True)) as send:
             await self.bot.file_parts_callback(callback)
         self.assertEqual(send.await_args.args[2], self.path)
+
+    async def test_gallery_full_zip_callback_and_existing_parts_remain_separate(self):
+        db.update_history_entry(self.index, media_kind="gallery", gallery_name="Gallery", image_count=2)
+        for n in (1, 2):
+            part = self.root / f"arhive/part-{n}.zip"
+            with zipfile.ZipFile(part, "w") as archive:
+                archive.writestr(f"{n}.jpg", bytes([n]) * 100)
+            db.append_zip_part(self.did, str(part))
+        before = db.get_history_entry(self.index)["zip_parts"]
+        keyboard = self.bot.build_history_actions_keyboard(self.index, "https://example.test")
+        callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
+        for expected in (f"gallery_zip:{self.did}", f"file_links:{self.did}", f"resend:{self.index}"):
+            self.assertIn(expected, callbacks)
+        callback = SimpleNamespace(data=f"gallery_zip:{self.did}", message=self.message, answer=AsyncMock())
+        await self.bot.gallery_zip_callback(callback)
+        keyboard = self.message.answer.await_args.kwargs["reply_markup"]
+        self.assertEqual(keyboard.inline_keyboard[0][0].text, "📦 Завантажити цільний ZIP")
+        self.assertTrue(keyboard.inline_keyboard[0][0].url)
+        self.assertEqual(keyboard.inline_keyboard[1][0].callback_data, f"file_parts:{self.did}")
+        self.assertEqual(db.get_history_entry(self.index)["zip_parts"], before)
+        self.message.answer_document.assert_not_awaited()
+        callback.data = f"file_parts:{self.did}"
+        with patch.object(self.bot, "send_existing_archive_from_history", AsyncMock()) as forward:
+            await self.bot.file_parts_callback(callback)
+        forward.assert_awaited_once_with(self.message, self.index)
+        self.message.answer.reset_mock()
+        callback.data = f"file_links:{self.did}"
+        await self.bot.file_links_callback(callback)
+        self.assertEqual(self.message.answer.await_count, 2)
+
+    async def test_unavailable_full_gallery_reports_error_without_issuing_link(self):
+        db.update_history_entry(self.index, media_kind="gallery")
+        callback = SimpleNamespace(data=f"gallery_zip:{self.did}", message=self.message, answer=AsyncMock())
+        await self.bot.gallery_zip_callback(callback)
+        self.assertIn("немає частин", self.message.answer.await_args.args[0])
+        with db.get_db() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM download_links").fetchone()[0], 0)
 
     async def test_oversize_gallery_file_can_be_archived_and_shared_by_link(self):
         image = self.root / "images/large.jpg"
