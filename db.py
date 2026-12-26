@@ -140,12 +140,24 @@ CREATE TABLE IF NOT EXISTS download_requests (
     UNIQUE(chat_id, url)
 );
 
+CREATE TABLE IF NOT EXISTS download_links (
+    token_hash TEXT PRIMARY KEY,
+    download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_download_links_expiry ON download_links(expires_at);
+CREATE INDEX IF NOT EXISTS idx_download_links_download ON download_links(download_id);
+
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY
 );
 """
 
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 
 
 def init_db():
@@ -539,6 +551,52 @@ def scheduled_downloads() -> list[dict]:
             WHERE status='interrupted' AND resume_url!='' AND auto_resume_at!='' ORDER BY id""")]
 
 
+def download_link_entry(download_id: int, chat_id: int) -> Optional[dict]:
+    """Only the originating chat may publish a file; retain known legacy owners."""
+    with get_db() as conn:
+        row = conn.execute("""SELECT d.* FROM downloads d WHERE d.id=? AND (
+            d.owner_chat_id=? OR (d.owner_chat_id='' AND d.media_kind='gallery' AND (
+                d.auto_resume_chat_id=?
+                OR EXISTS(SELECT 1 FROM archive_messages m WHERE m.download_id=d.id AND m.chat_id=?)
+                OR EXISTS(SELECT 1 FROM preview_messages m WHERE m.download_id=d.id AND m.chat_id=?)
+                OR EXISTS(SELECT 1 FROM image_messages m WHERE m.download_id=d.id AND m.chat_id=?)
+            )))""", (download_id, *([str(chat_id)] * 5))).fetchone()
+        if row is None:
+            return None
+        entry = dict(row)
+        entry["zip_parts"] = [r[0] for r in conn.execute(
+            "SELECT path FROM zip_parts WHERE download_id=? ORDER BY part_number", (download_id,))]
+        return entry
+
+
+def save_download_link(token_hash: str, download_id: int, chat_id: int, path: str,
+                       size: int, mtime_ns: int, expires_at: int, now: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM download_links WHERE expires_at<=?", (now,))
+        conn.execute("""INSERT INTO download_links
+            (token_hash,download_id,chat_id,path,size,mtime_ns,expires_at) VALUES (?,?,?,?,?,?,?)""",
+            (token_hash, download_id, str(chat_id), path, size, mtime_ns, expires_at))
+
+
+def get_download_link(token_hash: str, now: int) -> Optional[dict]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM download_links WHERE token_hash=? AND expires_at>?",
+                           (token_hash, now)).fetchone()
+        return dict(row) if row else None
+
+
+def revoke_download_link(token_hash: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM download_links WHERE token_hash=?", (token_hash,))
+
+
+def linked_download_paths(download_id: int, now: int) -> set[str]:
+    with get_db() as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT DISTINCT path FROM download_links WHERE download_id=? AND expires_at>?",
+            (download_id, now))}
+
+
 def add_history_entry(url: str, download_dir: str) -> int:
     """
     Додає новий запис. Повертає його порядковий індекс у списку (0-based),
@@ -608,7 +666,7 @@ def claim_download_request(token: str, chat_id: int, download_dir: str, *, media
         cursor = conn.execute(
             "INSERT INTO downloads(url, download_dir, date, media_kind, owner_chat_id) VALUES (?, ?, ?, ?, ?)",
             (request["url"], download_dir, datetime.now().strftime("%Y-%m-%d %H:%M"),
-             media_kind, str(chat_id) if media_kind == "video" else ""),
+             media_kind, str(chat_id)),
         )
         conn.execute("DELETE FROM download_requests WHERE token=? AND chat_id=?", (token, str(chat_id)))
         return cursor.lastrowid

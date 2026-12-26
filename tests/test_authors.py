@@ -121,7 +121,7 @@ class DatabaseTests(unittest.TestCase):
         db.append_zip_part(did, "stored.zip")
         db.append_archive_message(did, "123", 45)
         with db.get_db() as conn:
-            conn.execute("DELETE FROM schema_version WHERE version=7")
+            conn.execute("DELETE FROM schema_version WHERE version>=7")
             conn.execute("INSERT INTO schema_version VALUES (6)")
             for name in ("author_status", "author_checked_at", "author_error"):
                 conn.execute("ALTER TABLE downloads DROP COLUMN " + name)

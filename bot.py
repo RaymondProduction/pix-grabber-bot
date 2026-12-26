@@ -9,6 +9,7 @@ import zipfile
 import shutil
 import sys
 import os
+import time
 from collections import deque
 from typing import Optional
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from aiogram import F
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 import db
+from download_links import DownloadLinks, DownloadLinkError
 from pixiv_auth import PixivAuth, PixivAuthError, is_oauth_response, is_pixiv_url
 from media_support import ANIMATION_EXTENSIONS, PIXIV_POSTPROCESSORS, DownloadActivity, probe_animation
 from author_metadata import GALLERY_AUTHOR_POSTPROCESSOR, clean, parse_gallery_authors, source_platform, write_author_sidecar
@@ -60,6 +62,8 @@ video_delivery_lock = asyncio.Lock()
 
 ARCHIVE_DIR = Path("arhive")
 ARCHIVE_DIR.mkdir(exist_ok=True)
+download_links = DownloadLinks(CONFIG, (BASE_DOWNLOAD_DIR, VIDEO_DOWNLOAD_DIR, ARCHIVE_DIR),
+                               archive_root=ARCHIVE_DIR)
 
 HISTORY_PAGE_SIZE = db.HISTORY_PAGE_SIZE
 
@@ -406,13 +410,17 @@ def build_resume_keyboard(index: int) -> InlineKeyboardMarkup:
 
 
 def build_history_actions_keyboard(index: int, url: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    buttons = [
         [InlineKeyboardButton(text="📦 Переслати архів", callback_data=f"resend:{index}")],
         [InlineKeyboardButton(text="🖼 Фото й анімації зі скачаного", callback_data=f"all_photos:{index}")],
-        [InlineKeyboardButton(text="🔗 Отримати посилання", callback_data=f"get_url:{index}")],
+        [InlineKeyboardButton(text="🔗 Джерело", callback_data=f"get_url:{index}")],
         [InlineKeyboardButton(text="🗑 Видалити з історії", callback_data=f"delete_history_item:{index}")],
         [InlineKeyboardButton(text="⬅️ До історії", callback_data="show_history")]
-    ])
+    ]
+    if download_links.enabled:
+        buttons.insert(0, [InlineKeyboardButton(text="⬇️ Завантажити з Raspberry Pi",
+            callback_data=f"file_links:{db.find_download_id_by_index(index)}")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def format_author_lines(entry: dict) -> str:
@@ -466,6 +474,9 @@ async def protect_video_history(handler, event, data):
 def build_video_history_keyboard(index: int, entry: dict) -> InlineKeyboardMarkup:
     buttons = [[InlineKeyboardButton(text="🎬 Надіслати відео", callback_data=f"resend:{index}")],
                [InlineKeyboardButton(text="📄 Надіслати файлом", callback_data=f"video_document:{index}")]]
+    if download_links.enabled:
+        buttons.insert(0, [InlineKeyboardButton(text="⬇️ Завантажити з Raspberry Pi",
+                                               callback_data=f"file_links:{entry['_id']}")])
     if entry.get("status") == "interrupted":
         buttons.append([InlineKeyboardButton(text="⏩ Докачати", callback_data=f"resume:{index}")])
         platform = video_platform(entry.get("url", ""))
@@ -473,7 +484,7 @@ def build_video_history_keyboard(index: int, entry: dict) -> InlineKeyboardMarku
             buttons.append([video_login_button(int(entry["owner_chat_id"]), platform)])
             buttons.append([video_retry_button(platform)])
     buttons.extend([
-        [InlineKeyboardButton(text="🔗 Отримати посилання", callback_data=f"get_url:{index}")],
+        [InlineKeyboardButton(text="🔗 Джерело", callback_data=f"get_url:{index}")],
         [InlineKeyboardButton(text="🗑 Видалити з історії", callback_data=f"delete_history_item:{index}")],
         [InlineKeyboardButton(text="⬅️ До історії", callback_data="show_history")],
     ])
@@ -556,6 +567,74 @@ async def forward_video_reference(message, ref: dict | None) -> bool:
         return True
     except TelegramAPIError:
         return False
+
+
+async def send_file_link(message, download_id: int, path: Path, title: str, *, video: bool = False) -> bool:
+    if not download_links.enabled:
+        return False
+    try:
+        link = await asyncio.to_thread(download_links.issue, download_id, message.chat.id, path)
+    except DownloadLinkError:
+        return False
+    buttons = [[InlineKeyboardButton(text="⬇️ Завантажити оригінал", url=link["url"])]]
+    if video:
+        buttons.append([InlineKeyboardButton(text="📦 Надіслати частинами в Telegram",
+                                             callback_data=f"file_parts:{download_id}")])
+    try:
+        await message.answer(
+            f"💾 <b>{html.escape(title[:300])}</b>\n"
+            f"Розмір: {link['size'] / 1024 ** 2:.1f} МіБ. Повний файл без втрати якості.\n"
+            f"Посилання діє {download_links.ttl // 3600} год. Підтримується докачка.\n"
+            "Нове посилання можна отримати з історії.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            disable_web_page_preview=True)
+    except Exception:
+        db.revoke_download_link(link["token_hash"])
+        raise
+    return True
+
+
+@dp.callback_query(F.data.startswith("file_links:"))
+async def file_links_callback(callback: types.CallbackQuery):
+    value = callback.data.partition(":")[2]
+    entry = db.download_link_entry(int(value), callback.message.chat.id) if value.isdigit() and callback.message else None
+    if entry is None or not download_links.enabled:
+        await callback.answer("Посилання недоступне в цьому чаті.", show_alert=True)
+        return
+    await callback.answer()
+    if entry["media_kind"] == "video":
+        folder = Path(entry["download_dir"])
+        paths = [folder / item["file"] for item in saved_videos(folder)]
+    else:
+        paths = [resolve_zip_part_path(Path(p)) for p in entry["zip_parts"]]
+    sent = 0
+    for path in paths:
+        sent += await send_file_link(callback.message, entry["id"], path, path.name,
+                                    video=entry["media_kind"] == "video")
+    if not sent:
+        await callback.message.answer("Файли недоступні на SSD. Перевір сховище або повтори завантаження.")
+
+
+@dp.callback_query(F.data.startswith("file_parts:"))
+async def file_parts_callback(callback: types.CallbackQuery):
+    value = callback.data.partition(":")[2]
+    entry = db.download_link_entry(int(value), callback.message.chat.id) if value.isdigit() and callback.message else None
+    if entry is None or entry["media_kind"] != "video":
+        await callback.answer("Запис не знайдено в цьому чаті.", show_alert=True)
+        return
+    await callback.answer()
+    async with video_delivery_lock:
+        current = db.get_history_entry(db.find_history_index_by_id(entry["id"]))
+        if current is None:
+            return
+        folder = Path(current["download_dir"])
+        for item in saved_videos(folder):
+            path = folder / item["file"]
+            if path.is_file() and not path.is_symlink():
+                try:
+                    await send_video_parts(callback.message, current, path, str(item.get("title") or path.stem))
+                except VideoDeliveryError as error:
+                    await callback.message.answer(f"⚠️ {html.escape(str(error))}")
 
 
 async def send_video_parts(message, entry: dict, path: Path, title: str) -> bool:
@@ -663,7 +742,10 @@ async def deliver_saved_videos(message, entry: dict, *, as_document: bool):
         caption = html.escape(str(item.get("title") or path.stem)[:300]) + "\n" + format_author_lines(entry)
         try:
             if size > MAX_DOCUMENT_UPLOAD_SIZE:
-                sent_count += await send_video_parts(message, entry, path, title)
+                if await send_file_link(message, entry["_id"], path, title, video=True):
+                    sent_count += 1
+                else:
+                    sent_count += await send_video_parts(message, entry, path, title)
                 continue
             kind = "video_document"
             if not as_document and path.suffix.lower() == ".mp4" and size <= MAX_VIDEO_UPLOAD_SIZE:
@@ -685,7 +767,10 @@ async def deliver_saved_videos(message, entry: dict, *, as_document: bool):
             sent_count += 1
         except TelegramEntityTooLarge:
             try:
-                sent_count += await send_video_parts(message, entry, path, title)
+                if await send_file_link(message, entry["_id"], path, title, video=True):
+                    sent_count += 1
+                else:
+                    sent_count += await send_video_parts(message, entry, path, title)
             except VideoDeliveryError as exc:
                 await message.answer(f"⚠️ {html.escape(str(exc))}")
         except VideoDeliveryError as exc:
@@ -1192,6 +1277,10 @@ def create_sized_zip_parts(folder, images, safe_name, first_part_number, max_siz
         group = pending.popleft()
         path = create_streaming_zip_part(folder, group, safe_name, part_number)
         if path.stat().st_size > max_size:
+            if len(group) == 1 and download_links.enabled:
+                yield path, group
+                part_number += 1
+                continue
             path.unlink()
             if len(group) == 1:
                 raise ValueError(f"Зображення {group[0].name} завелике для однієї частини ZIP")
@@ -1231,6 +1320,9 @@ async def send_single_archive_part(
     gallery_name: str, part_number: int, image_count: int,
     history_index: int, is_final_part: bool = False
 ):
+    if zip_path.stat().st_size > MAX_DOCUMENT_UPLOAD_SIZE:
+        if await send_file_link(message, _get_download_id(history_index), zip_path, gallery_name):
+            return
     gallery_name = html.escape(gallery_name)
     if part_number == 1 and is_final_part:
         caption = f"📦 Готово!\nФайлів: {image_count}\nНазва: {gallery_name}"
@@ -1427,7 +1519,9 @@ async def finalize_streaming_archives(
 
     entry = db.get_history_entry(history_index)
     delivery_note = ""
-    if len(entry.get("archive_messages") or []) < len(entry.get("zip_parts") or []):
+    linked = db.linked_download_paths(entry["_id"], int(time.time()))
+    linked_parts = sum(str(Path(p).resolve()) in linked for p in entry.get("zip_parts", []))
+    if len(entry.get("archive_messages") or []) + linked_parts < len(entry.get("zip_parts") or []):
         delivery_note = "\n⚠️ Частину архівів не надіслано. Вони збережені — відкрий запис в історії та надішли архів повторно."
     await message.answer(
         f"✅ Скачування завершено.\n"
@@ -1864,6 +1958,9 @@ async def run_download(message: types.Message, url: str, history_index: int, dow
 
 async def run_gallery_download(message: types.Message, url: str, history_index: int, download_dir: Path):
     download_id = db.find_download_id_by_index(history_index)
+    current = db.get_history_entry(history_index)
+    if current is not None and not current.get("owner_chat_id"):
+        db.update_history_entry(history_index, owner_chat_id=str(message.chat.id))
     cfg = get_site_config(url)
     username = cfg.get("username")
     password = cfg.get("password")
@@ -2519,6 +2616,9 @@ async def send_existing_archive_from_history(message: types.Message, index: int)
     sent_messages = []
     total_parts = len(existing)
     for part_number, zip_path in enumerate(existing, start=1):
+        if zip_path.stat().st_size > MAX_DOCUMENT_UPLOAD_SIZE:
+            if await send_file_link(message, entry["_id"], zip_path, zip_path.name):
+                continue
         caption = (
             f"📦 {entry['gallery_name']}\n🖼 {entry['image_count']} файлів\n📅 {entry['date']}\n🔗 {entry['url']}"
             if total_parts == 1 else
@@ -3491,8 +3591,13 @@ async def main():
     recover_legacy_video_downloads()
     get_download_queue()
     asyncio.create_task(auto_resume_worker())
+    download_runner = await download_links.start()
     logging.info("🚀 Бот запущено...")
-    await dp.start_polling(bot, skip_updates=True)
+    try:
+        await dp.start_polling(bot, skip_updates=True)
+    finally:
+        if download_runner is not None:
+            await download_runner.cleanup()
 
 
 if __name__ == "__main__":
